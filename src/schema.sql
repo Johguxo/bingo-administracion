@@ -39,15 +39,26 @@ CREATE TABLE IF NOT EXISTS bingos (
   CONSTRAINT bingo_rango_valido CHECK (card_max >= card_min)
 );
 
--- Catálogo de grupos / zonas.
-CREATE TABLE IF NOT EXISTS zonas (
-  nombre TEXT PRIMARY KEY,
-  orden  SMALLINT NOT NULL DEFAULT 0
+-- Cada vendedor queda asociado a un solo bingo (NULL = aún sin asignar).
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS bingo_id BIGINT REFERENCES bingos(id) ON DELETE SET NULL;
+
+-- Grupos / zonas, configurables por bingo.
+CREATE TABLE IF NOT EXISTS bingo_zonas (
+  id       BIGSERIAL PRIMARY KEY,
+  bingo_id BIGINT   NOT NULL REFERENCES bingos(id) ON DELETE CASCADE,
+  nombre   TEXT     NOT NULL,
+  orden    SMALLINT NOT NULL DEFAULT 0,
+  UNIQUE (bingo_id, nombre)
 );
-INSERT INTO zonas (nombre, orden) VALUES
-  ('Sin asignar', 0), ('Zona Centro', 1), ('Zona Norte', 2), ('Zona Sur', 3),
-  ('Grupo Juvenil', 4), ('Coro Parroquial', 5), ('Catequesis', 6), ('Pastoral Social', 7)
-ON CONFLICT (nombre) DO NOTHING;
+
+-- Asignación de zona a cartones (vendidos o no); una zona por cartón.
+CREATE TABLE IF NOT EXISTS tarjeta_zonas (
+  bingo_id    BIGINT  NOT NULL REFERENCES bingos(id) ON DELETE CASCADE,
+  card_number INTEGER NOT NULL,
+  zona_id     BIGINT  NOT NULL REFERENCES bingo_zonas(id) ON DELETE CASCADE,
+  PRIMARY KEY (bingo_id, card_number)
+);
+CREATE INDEX IF NOT EXISTS tarjeta_zonas_zona_idx ON tarjeta_zonas (zona_id);
 
 -- Ventas de cartones, enlazadas a un bingo y al vendedor que las registró.
 CREATE TABLE IF NOT EXISTS ventas (
@@ -71,3 +82,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS ventas_carton_activo
 CREATE INDEX IF NOT EXISTS ventas_bingo_idx    ON ventas (bingo_id);
 CREATE INDEX IF NOT EXISTS ventas_vendedor_idx ON ventas (vendedor_id);
 CREATE INDEX IF NOT EXISTS ventas_status_idx   ON ventas (status);
+
+-- Backfill: las zonas históricas registradas en ventas pasan al nuevo modelo.
+-- ON CONFLICT DO NOTHING: reejecutar la migración no pisa asignaciones del admin.
+INSERT INTO bingo_zonas (bingo_id, nombre)
+SELECT DISTINCT v.bingo_id, v.zona FROM ventas v
+ WHERE v.status = 'activa' AND v.zona <> 'Sin asignar'
+ON CONFLICT (bingo_id, nombre) DO NOTHING;
+
+INSERT INTO tarjeta_zonas (bingo_id, card_number, zona_id)
+SELECT v.bingo_id, v.card_number, bz.id
+  FROM ventas v
+  JOIN bingo_zonas bz ON bz.bingo_id = v.bingo_id AND bz.nombre = v.zona
+ WHERE v.status = 'activa' AND v.zona <> 'Sin asignar'
+ON CONFLICT (bingo_id, card_number) DO NOTHING;

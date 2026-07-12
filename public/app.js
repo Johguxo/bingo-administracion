@@ -9,7 +9,7 @@
 
   // ----- Estado --------------------------------------------------------------
   const session = { token: localStorage.getItem(TOKEN_KEY) || null, user: null };
-  const server = { bingos: [], bingoId: null, bingo: null, ventas: {}, zonas: [], metodos: [], usuarios: [] };
+  const server = { bingos: [], bingoId: null, bingo: null, ventas: {}, zonas: [], asignaciones: {}, metodos: [], usuarios: [] };
   const ui = {
     booting: true,
     view: 'caja', // 'caja' | 'admin'
@@ -23,8 +23,10 @@
     busy: false,
     // caja
     inputMode: 'lista', textInput: '', blkDesde: '', cantidad: 10,
-    seleccion: [], metodo: null, zona: 'Sin asignar', warn: null,
+    seleccion: [], metodo: null, warn: null,
     filtro: '', filtroEstado: 'todos', detalle: null, showConfig: false,
+    // grupos / zonas (solo admin)
+    grupos: { zonaSel: null, input: '', nuevaZona: '', warn: null },
     // modales admin
     modal: null, form: {},
     toast: null, error: null,
@@ -36,6 +38,11 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const metodoById = (id) => server.metodos.find((m) => m.id === id) || {};
   const cfg = () => server.bingo || { precio: 5, min: 3450, max: 5450, estado: 'activo' };
+  const zonaDeCarton = (n) => {
+    const zid = server.asignaciones[n];
+    const z = zid && server.zonas.find((x) => x.id === zid);
+    return z ? z.nombre : 'Sin asignar';
+  };
 
   function toast(msg, type = 'ok') {
     clearTimeout(toastTimer);
@@ -93,19 +100,26 @@
   async function loadBingos() {
     const { bingos } = await api('/api/bingos');
     server.bingos = bingos;
-    const guardado = Number(localStorage.getItem(BINGO_KEY));
-    const existe = bingos.some((b) => b.id === guardado);
-    server.bingoId = existe ? guardado : (bingos[0] ? bingos[0].id : null);
+    // El vendedor recibe solo su bingo asignado; el guardado en localStorage es solo para admin.
+    if (session.user && session.user.rol === 'admin') {
+      const guardado = Number(localStorage.getItem(BINGO_KEY));
+      const existe = bingos.some((b) => b.id === guardado);
+      server.bingoId = existe ? guardado : (bingos[0] ? bingos[0].id : null);
+    } else {
+      server.bingoId = bingos[0] ? bingos[0].id : null;
+    }
   }
 
   async function loadState() {
-    if (!server.bingoId) { server.bingo = null; server.ventas = {}; return; }
+    if (!server.bingoId) { server.bingo = null; server.ventas = {}; server.asignaciones = {}; return; }
     const data = await api('/api/state?bingo=' + server.bingoId);
     server.bingo = data.bingo;
     server.zonas = data.zonas;
+    server.asignaciones = data.asignaciones || {};
     server.metodos = data.metodos;
     server.ventas = data.ventas;
-    localStorage.setItem(BINGO_KEY, String(server.bingoId));
+    if (ui.grupos.zonaSel && !server.zonas.some((z) => z.id === ui.grupos.zonaSel)) ui.grupos.zonaSel = null;
+    if (session.user && session.user.rol === 'admin') localStorage.setItem(BINGO_KEY, String(server.bingoId));
   }
 
   // ----- Login ---------------------------------------------------------------
@@ -189,7 +203,6 @@
     tab(el) { ui.tab = el.dataset.tab; ui.detalle = null; render(); },
     adminTab(el) { ui.adminTab = el.dataset.atab; render(); },
     // caja
-    zona(el) { ui.zona = el.value; },
     mode(el) { ui.inputMode = el.dataset.mode; ui.warn = null; render(); },
     addLista() { addNums(parseNumeros(ui.textInput)); },
     cantMinus() { ui.cantidad = Math.max(1, ui.cantidad - 1); render(); },
@@ -207,8 +220,8 @@
       if (!ui.seleccion.length) return toast('Agrega al menos un cartón', 'warn');
       if (!ui.metodo) return toast('Elige un método de pago', 'warn');
       try {
-        const r = await api('/api/ventas', { method: 'POST', body: JSON.stringify({ bingo: server.bingoId, cards: ui.seleccion.slice(), metodo: ui.metodo, zona: ui.zona }) });
-        r.registrados.forEach((n) => { server.ventas[n] = { metodo: ui.metodo, zona: ui.zona, precio: r.precio, fecha: Date.now(), vendedor: r.vendedor }; });
+        const r = await api('/api/ventas', { method: 'POST', body: JSON.stringify({ bingo: server.bingoId, cards: ui.seleccion.slice(), metodo: ui.metodo }) });
+        r.registrados.forEach((n) => { server.ventas[n] = { metodo: ui.metodo, precio: r.precio, fecha: Date.now(), vendedor: r.vendedor }; });
         const count = r.registrados.length;
         ui.seleccion = []; ui.metodo = null; ui.textInput = ''; ui.blkDesde = ''; ui.warn = null;
         if (count) toast('✓ ' + count + ' cartón(es) · S/ ' + money(r.total) + ' registrado', 'ok');
@@ -232,6 +245,43 @@
       catch (e) { toast(e.message, 'warn'); }
     },
     estado(el) { ui.filtroEstado = el.dataset.estado; render(); },
+    // admin: grupos / zonas
+    gZonaSel(el) { ui.grupos.zonaSel = Number(el.value) || null; ui.grupos.warn = null; render(); },
+    async crearZona() {
+      const nombre = ui.grupos.nuevaZona.trim();
+      if (!nombre) return toast('Escribe el nombre de la zona', 'warn');
+      try {
+        const { id } = await api('/api/zonas', { method: 'POST', body: JSON.stringify({ bingo: server.bingoId, nombre }) });
+        ui.grupos.nuevaZona = '';
+        await loadState();
+        ui.grupos.zonaSel = id;
+        toast('Zona "' + nombre + '" creada', 'ok'); render();
+      } catch (e) { toast(e.message, 'warn'); }
+    },
+    async asignarZona() {
+      if (!ui.grupos.zonaSel) return toast('Elige primero una zona', 'warn');
+      const nums = parseNumeros(ui.grupos.input);
+      if (!nums.length) { ui.grupos.warn = 'Ingresa al menos un número válido.'; return render(); }
+      const { min, max } = cfg();
+      const validos = [...new Set(nums)].filter((n) => n >= min && n <= max);
+      const fuera = nums.length - validos.length;
+      if (!validos.length) { ui.grupos.warn = 'Todos los números están fuera del rango ' + min + '–' + max + '.'; return render(); }
+      try {
+        const r = await api('/api/zonas/asignar', { method: 'POST', body: JSON.stringify({ bingo: server.bingoId, zona: ui.grupos.zonaSel, cards: validos }) });
+        ui.grupos.input = '';
+        ui.grupos.warn = fuera ? 'Omitidos ' + fuera + ' fuera de rango.' : null;
+        await loadState();
+        toast('✓ ' + r.asignados + ' tarjeta(s) asignadas', 'ok'); render();
+      } catch (e) { toast(e.message, 'warn'); }
+    },
+    async quitarZona(el) {
+      const n = +el.dataset.num;
+      try {
+        await api('/api/zonas/asignar', { method: 'POST', body: JSON.stringify({ bingo: server.bingoId, zona: null, cards: [n] }) });
+        await loadState();
+        render();
+      } catch (e) { toast(e.message, 'warn'); }
+    },
     // admin: bingos
     nuevoBingo() { ui.modal = 'nuevoBingo'; ui.form = { nombre: '', fecha: '', precio: '5', min: '3450', max: '5450' }; render(); },
     async crearBingo() {
@@ -262,12 +312,13 @@
     },
     // admin: usuarios
     async openVendedores() { try { const { usuarios } = await api('/api/usuarios'); server.usuarios = usuarios; } catch (e) { toast(e.message, 'warn'); } ui.adminTab = 'vendedores'; render(); },
-    nuevoVendedor() { ui.modal = 'nuevoUsuario'; ui.form = { rol: 'vendedor', nombre: '', codigo: '', username: '', password: '' }; render(); },
+    nuevoVendedor() { ui.modal = 'nuevoUsuario'; ui.form = { rol: 'vendedor', nombre: '', codigo: '', username: '', password: '', bingo: server.bingoId ? String(server.bingoId) : '' }; render(); },
     formRol(el) { ui.form.rol = el.value; render(); },
+    formBingo(el) { ui.form.bingo = el.value; },
     async crearUsuario() {
       const body = ui.form.rol === 'admin'
         ? { rol: 'admin', nombre: ui.form.nombre, username: ui.form.username, password: ui.form.password }
-        : { rol: 'vendedor', nombre: ui.form.nombre, codigo: ui.form.codigo };
+        : { rol: 'vendedor', nombre: ui.form.nombre, codigo: ui.form.codigo, bingo: ui.form.bingo ? Number(ui.form.bingo) : null };
       try { await api('/api/usuarios', { method: 'POST', body: JSON.stringify(body) }); ui.modal = null; const { usuarios } = await api('/api/usuarios'); server.usuarios = usuarios; toast('Usuario creado', 'ok'); render(); }
       catch (e) { toast(e.message, 'warn'); }
     },
@@ -287,6 +338,20 @@
         try { await api('/api/usuarios/' + id, { method: 'PATCH', body: JSON.stringify({ password: p }) }); toast('Contraseña actualizada', 'ok'); }
         catch (e) { toast(e.message, 'warn'); }
       }
+    },
+    asignarBingo(el) {
+      const id = Number(el.dataset.id); const u = server.usuarios.find((x) => x.id === id); if (!u) return;
+      ui.modal = 'asignarBingo';
+      ui.form = { usuarioId: id, nombre: u.nombre, bingo: u.bingoId ? String(u.bingoId) : '' };
+      render();
+    },
+    async guardarBingoVendedor() {
+      try {
+        await api('/api/usuarios/' + ui.form.usuarioId, { method: 'PATCH', body: JSON.stringify({ bingo: ui.form.bingo ? Number(ui.form.bingo) : null }) });
+        ui.modal = null;
+        const { usuarios } = await api('/api/usuarios'); server.usuarios = usuarios;
+        toast('Bingo del vendedor actualizado', 'ok'); render();
+      } catch (e) { toast(e.message, 'warn'); }
     },
     closeModal() { ui.modal = null; render(); },
     stop() {},
@@ -345,13 +410,11 @@
     const chips = ui.seleccion.map((n) => `<button data-action="removeChip" data-num="${n}" style="display:inline-flex;align-items:center;gap:7px;padding:8px 11px;border-radius:11px;border:1.5px solid var(--line);background:var(--surface2);color:var(--ink);font-weight:800;font-size:15px;cursor:pointer;">${n}<span style="color:var(--soft);font-size:15px;line-height:1;">×</span></button>`).join('');
 
     const inputBlock = ui.inputMode === 'lista'
-      ? `<div><div style="display:flex;gap:8px;"><input id="textInput" data-action="textInput" value="${esc(ui.textInput)}" placeholder="Ej: 3450, 3452, 3460-3470" inputmode="numeric" style="flex:1;min-width:0;${inputCss}" /><button data-action="addLista" style="flex:none;padding:0 18px;border-radius:14px;border:none;background:var(--primary);color:var(--primaryink);font-weight:800;font-size:15px;cursor:pointer;">Añadir</button></div><p style="font-size:12px;color:var(--soft);margin:9px 2px 0;line-height:1.4;">Separa con comas. Usa guion para un bloque: <b style="color:var(--ink);">3460-3470</b>.</p></div>`
+      ? `<div><div style="display:flex;gap:8px;"><input id="textInput" data-action="textInput" value="${esc(ui.textInput)}" placeholder="Ej: 3450, 3452, 3460-3470" inputmode="text" style="flex:1;min-width:0;${inputCss}" /><button data-action="addLista" style="flex:none;padding:0 18px;border-radius:14px;border:none;background:var(--primary);color:var(--primaryink);font-weight:800;font-size:15px;cursor:pointer;">Añadir</button></div><p style="font-size:12px;color:var(--soft);margin:9px 2px 0;line-height:1.4;">Separa con comas. Usa guion para un bloque: <b style="color:var(--ink);">3460-3470</b>.</p></div>`
       : `<div><div style="display:flex;gap:10px;align-items:flex-end;"><div style="flex:1;"><span style="display:block;font-size:11px;font-weight:800;color:var(--soft);margin-bottom:5px;">Desde el número</span><input id="blkDesde" data-action="blkDesde" value="${esc(ui.blkDesde)}" inputmode="numeric" placeholder="${min}" style="${inputCss}font-weight:800;" /></div><div style="flex:1;"><span style="display:block;font-size:11px;font-weight:800;color:var(--soft);margin-bottom:5px;">Cantidad</span><div style="display:flex;align-items:center;background:var(--surface);border:2px solid var(--line);border-radius:13px;overflow:hidden;"><button data-action="cantMinus" style="flex:none;width:42px;height:46px;border:none;background:var(--surface2);color:var(--ink);font-size:22px;font-weight:800;cursor:pointer;">−</button><span style="flex:1;text-align:center;font-size:17px;font-weight:800;color:var(--ink);">${ui.cantidad}</span><button data-action="cantPlus" style="flex:none;width:42px;height:46px;border:none;background:var(--surface2);color:var(--ink);font-size:22px;font-weight:800;cursor:pointer;">+</button></div></div></div><button data-action="addBloque" style="width:100%;margin-top:11px;padding:13px;border-radius:13px;border:2px dashed var(--primary);background:transparent;color:var(--primary);font-weight:800;font-size:15px;cursor:pointer;">+ Generar bloque de ${ui.cantidad} cartones</button></div>`;
 
     return `<div>
       ${cerrado ? `<div style="margin-bottom:14px;background:rgba(216,57,43,0.10);border:1.5px solid var(--danger);color:var(--danger);border-radius:12px;padding:11px 14px;font-size:13px;font-weight:800;">Este bingo está cerrado. No se pueden registrar ventas.</div>` : ''}
-      <section style="margin-bottom:18px;"><label style="${labelCss}">Grupo / Zona</label>
-        <select data-action="zona" style="${inputCss}appearance:none;-webkit-appearance:none;cursor:pointer;">${server.zonas.map((z) => `<option value="${esc(z)}" ${z === ui.zona ? 'selected' : ''}>${esc(z)}</option>`).join('')}</select></section>
       <section style="margin-bottom:16px;"><label style="${labelCss}">Números &nbsp;·&nbsp; del ${min} al ${max}</label>
         <div style="display:flex;gap:6px;background:var(--surface2);padding:4px;border-radius:13px;margin-bottom:12px;"><button data-action="mode" data-mode="lista" style="${seg(ui.inputMode === 'lista')}">Lista / rango</button><button data-action="mode" data-mode="bloque" style="${seg(ui.inputMode === 'bloque')}">Bloque por cantidad</button></div>
         ${inputBlock}
@@ -406,7 +469,7 @@
       return `<div style="padding:13px 0;border-bottom:1.5px solid var(--line);"><div style="display:flex;align-items:center;gap:9px;margin-bottom:8px;"><span style="width:12px;height:12px;border-radius:50%;background:${m.color};flex:none;"></span><span style="font-weight:800;color:var(--ink);font-size:15px;flex:1;">${m.label}</span><span style="font-weight:800;color:var(--ink);font-size:15px;">S/ ${money(monto)}</span></div><div style="display:flex;align-items:center;gap:10px;"><div style="flex:1;height:9px;background:var(--surface2);border-radius:99px;overflow:hidden;"><div style="width:${vendidos ? (c / vendidos) * 100 : 0}%;height:100%;background:${m.color};border-radius:inherit;transition:width .4s;"></div></div><span style="font-size:12px;font-weight:800;color:var(--soft);min-width:74px;text-align:right;">${c} · ${p}%</span></div></div>`;
     }).join('');
     const zmap = {};
-    entries.forEach(([, v]) => { if (!zmap[v.zona]) zmap[v.zona] = { count: 0, monto: 0 }; zmap[v.zona].count++; zmap[v.zona].monto += v.precio ?? precio; });
+    entries.forEach(([n, v]) => { const z = zonaDeCarton(Number(n)); if (!zmap[z]) zmap[z] = { count: 0, monto: 0 }; zmap[z].count++; zmap[z].monto += v.precio ?? precio; });
     const zonaStats = Object.entries(zmap).map(([z, d]) => ({ z, ...d, pct: vendidos ? Math.round((d.count / vendidos) * 100) : 0 })).sort((a, b) => b.count - a.count).map((z) => `<div style="padding:13px 0;border-bottom:1.5px solid var(--line);"><div style="display:flex;align-items:center;gap:9px;margin-bottom:8px;"><span style="font-weight:800;color:var(--ink);font-size:15px;flex:1;">${esc(z.z)}</span><span style="font-weight:800;color:var(--ink);font-size:15px;">S/ ${money(z.monto)}</span></div><div style="display:flex;align-items:center;gap:10px;"><div style="flex:1;height:9px;background:var(--surface2);border-radius:99px;overflow:hidden;"><div style="width:${vendidos ? (z.count / vendidos) * 100 : 0}%;height:100%;background:var(--accent);border-radius:inherit;transition:width .4s;"></div></div><span style="font-size:12px;font-weight:800;color:var(--soft);min-width:74px;text-align:right;">${z.count} · ${z.pct}%</span></div></div>`).join('');
     return `<div>
       <div style="background:var(--surface);border:2px solid var(--line);border-radius:18px;padding:18px;margin-bottom:14px;"><div style="font-size:12px;font-weight:800;color:var(--soft);text-transform:uppercase;letter-spacing:.6px;margin-bottom:6px;">Cartones vendidos</div><div style="font-family:'Baloo 2',cursive;font-weight:800;font-size:38px;line-height:1;color:var(--ink);">${vendidos} <span style="font-size:20px;color:var(--soft);">/ ${total}</span></div><div style="height:12px;background:var(--surface2);border-radius:99px;overflow:hidden;margin:14px 0 9px;"><div style="width:${pct}%;height:100%;background:var(--good);border-radius:inherit;transition:width .5s;"></div></div><div style="display:flex;justify-content:space-between;font-size:13px;font-weight:800;"><span style="color:var(--good);">${pct}% vendido</span><span style="color:var(--soft);">${disponibles} disponibles</span></div></div>
@@ -415,6 +478,38 @@
       <div style="background:var(--surface);border:2px solid var(--line);border-radius:18px;padding:6px 16px;margin-bottom:18px;">${metodoStats}</div>
       <div style="font-family:'Baloo 2',cursive;font-weight:800;font-size:17px;color:var(--ink);margin-bottom:11px;">Por grupo / zona</div>
       ${vendidos ? `<div style="background:var(--surface);border:2px solid var(--line);border-radius:18px;padding:6px 16px;">${zonaStats}</div>` : `<div style="background:var(--surface2);border-radius:14px;padding:18px;text-align:center;font-size:13px;font-weight:700;color:var(--soft);">Aún no hay ventas registradas.</div>`}
+    </div>`;
+  }
+
+  function screenGrupos() {
+    const { min, max } = cfg();
+    const counts = {};
+    Object.values(server.asignaciones).forEach((zid) => { counts[zid] = (counts[zid] || 0) + 1; });
+    const opciones = server.zonas.map((z) => `<option value="${z.id}" ${z.id === ui.grupos.zonaSel ? 'selected' : ''}>${esc(z.nombre)} (${counts[z.id] || 0})</option>`).join('');
+    const asignadas = ui.grupos.zonaSel
+      ? Object.entries(server.asignaciones).filter(([, zid]) => zid === ui.grupos.zonaSel).map(([n]) => Number(n)).sort((a, b) => a - b)
+      : [];
+    const chips = asignadas.map((n) => {
+      const v = server.ventas[n]; const m = v && metodoById(v.metodo);
+      const dot = v ? `<span title="Vendido · ${m.label || v.metodo}" style="width:8px;height:8px;border-radius:50%;background:${(m && m.color) || 'var(--good)'};flex:none;"></span>` : '';
+      return `<button data-action="quitarZona" data-num="${n}" style="display:inline-flex;align-items:center;gap:6px;padding:8px 11px;border-radius:11px;border:1.5px solid var(--line);background:var(--surface2);color:var(--ink);font-weight:800;font-size:15px;cursor:pointer;">${dot}${n}<span style="color:var(--soft);font-size:15px;line-height:1;">×</span></button>`;
+    }).join('');
+    return `<div>
+      <section style="margin-bottom:18px;"><label style="${labelCss}">Grupo / Zona de este bingo</label>
+        ${server.zonas.length
+          ? `<select id="gZonaSel" data-action="gZonaSel" style="${inputCss}appearance:none;-webkit-appearance:none;cursor:pointer;"><option value="">— Elige una zona —</option>${opciones}</select>`
+          : `<div style="background:var(--surface2);border-radius:14px;padding:16px;text-align:center;font-size:13px;font-weight:700;color:var(--soft);">Este bingo aún no tiene zonas. Crea la primera aquí abajo.</div>`}</section>
+      <section style="margin-bottom:18px;"><label style="${labelCss}">Nueva zona</label>
+        <div style="display:flex;gap:8px;"><input id="gNuevaZona" data-action="gNuevaZona" value="${esc(ui.grupos.nuevaZona)}" placeholder="Ej: Grupo Juvenil" style="flex:1;min-width:0;${inputCss}" /><button data-action="crearZona" style="flex:none;padding:0 18px;border-radius:14px;border:none;background:var(--primary);color:var(--primaryink);font-weight:800;font-size:15px;cursor:pointer;">Crear</button></div></section>
+      ${ui.grupos.zonaSel ? `
+      <section style="margin-bottom:16px;"><label style="${labelCss}">Asignar tarjetas &nbsp;·&nbsp; del ${min} al ${max}</label>
+        <div style="display:flex;gap:8px;"><input id="gInput" data-action="gInput" value="${esc(ui.grupos.input)}" placeholder="Ej: 3450, 3452, 3460-3470" inputmode="text" style="flex:1;min-width:0;${inputCss}" /><button data-action="asignarZona" style="flex:none;padding:0 18px;border-radius:14px;border:none;background:var(--primary);color:var(--primaryink);font-weight:800;font-size:15px;cursor:pointer;">Asignar</button></div>
+        <p style="font-size:12px;color:var(--soft);margin:9px 2px 0;line-height:1.4;">Separa con comas. Usa guion para un bloque: <b style="color:var(--ink);">3460-3470</b>. Puedes asignar tarjetas vendidas o disponibles.</p>
+        ${ui.grupos.warn ? `<div style="margin-top:11px;background:rgba(244,150,30,0.13);border:1.5px solid rgba(244,150,30,0.5);color:var(--ink);border-radius:12px;padding:10px 13px;font-size:13px;font-weight:700;line-height:1.4;">${esc(ui.grupos.warn)}</div>` : ''}</section>
+      <section style="background:var(--surface);border:2px solid var(--line);border-radius:18px;padding:15px;">
+        <div style="font-family:'Baloo 2',cursive;font-weight:800;color:var(--ink);font-size:17px;margin-bottom:12px;">${asignadas.length} tarjeta(s) en esta zona</div>
+        ${asignadas.length ? `<div style="display:flex;flex-wrap:wrap;gap:8px;max-height:280px;overflow-y:auto;">${chips}</div><p style="font-size:12px;color:var(--soft);margin:10px 2px 0;">Toca una tarjeta (×) para quitarla de la zona.</p>` : `<div style="font-size:13px;font-weight:700;color:var(--soft);">Aún no hay tarjetas asignadas a esta zona.</div>`}
+      </section>` : ''}
     </div>`;
   }
 
@@ -443,7 +538,8 @@
   function adminVendedores() {
     const rows = server.usuarios.map((u) => `<div style="background:var(--surface);border:2px solid var(--line);border-radius:16px;padding:14px;margin-bottom:10px;display:flex;align-items:center;gap:12px;">
       <div style="width:42px;height:42px;border-radius:12px;background:var(--surface2);display:flex;align-items:center;justify-content:center;font-family:'Baloo 2',cursive;font-weight:800;font-size:18px;color:var(--ink);flex:none;">${esc(u.nombre.charAt(0).toUpperCase())}</div>
-      <div style="flex:1;min-width:0;"><div style="font-weight:800;color:var(--ink);font-size:15px;">${esc(u.nombre)}</div><div style="font-size:12px;font-weight:700;color:var(--soft);">${u.rol === 'admin' ? 'Admin · ' + esc(u.username) : 'Vendedor · ' + u.ventas + ' ventas'}${u.activo ? '' : ' · inactivo'}</div></div>
+      <div style="flex:1;min-width:0;"><div style="font-weight:800;color:var(--ink);font-size:15px;">${esc(u.nombre)}</div><div style="font-size:12px;font-weight:700;color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${u.rol === 'admin' ? 'Admin · ' + esc(u.username) : 'Vendedor · ' + u.ventas + ' ventas · ' + (u.bingoNombre ? esc(u.bingoNombre) : 'sin bingo')}${u.activo ? '' : ' · inactivo'}</div></div>
+      ${u.rol === 'vendedor' ? `<button data-action="asignarBingo" data-id="${u.id}" title="Asignar bingo" style="flex:none;padding:8px 11px;border-radius:10px;border:2px solid var(--line);background:var(--surface2);color:var(--ink);font-weight:800;font-size:12px;cursor:pointer;">🎯</button>` : ''}
       <button data-action="cambiarCred" data-id="${u.id}" title="Cambiar credencial" style="flex:none;padding:8px 11px;border-radius:10px;border:2px solid var(--line);background:var(--surface2);color:var(--ink);font-weight:800;font-size:12px;cursor:pointer;">🔑</button>
       <button data-action="toggleUsuario" data-id="${u.id}" style="flex:none;padding:8px 11px;border-radius:10px;border:2px solid ${u.activo ? 'var(--line)' : 'var(--good)'};background:${u.activo ? 'var(--surface2)' : 'transparent'};color:${u.activo ? 'var(--soft)' : 'var(--good)'};font-weight:800;font-size:12px;cursor:pointer;">${u.activo ? 'Desactivar' : 'Activar'}</button>
     </div>`).join('');
@@ -464,7 +560,7 @@
         <div style="display:flex;align-items:center;gap:14px;margin-bottom:18px;"><div style="width:62px;height:62px;border-radius:16px;background:${m.color || 'var(--primary)'};color:#fff;display:flex;align-items:center;justify-content:center;font-family:'Baloo 2',cursive;font-weight:800;font-size:22px;flex:none;">${ui.detalle.num}</div><div><div style="font-family:'Baloo 2',cursive;font-weight:800;font-size:20px;color:var(--ink);">Cartón ${ui.detalle.num}</div><div style="font-size:13px;font-weight:700;color:var(--good);">Pagado · S/ ${money(ui.detalle.precio ?? cfg().precio)}</div></div></div>
         <div style="background:var(--surface2);border-radius:14px;padding:4px 16px;margin-bottom:16px;">
           ${detRow('Método', m.label || ui.detalle.metodo)}
-          ${detRow('Grupo / Zona', ui.detalle.zona)}
+          ${detRow('Grupo / Zona', zonaDeCarton(ui.detalle.num))}
           ${detRow('Vendedor', ui.detalle.vendedor || '—')}
           ${detRow('Registrado', fecha, true)}
         </div>
@@ -488,8 +584,16 @@
         <label style="${labelCss}">Nombre</label><input id="f_unombre" data-action="f_unombre" value="${esc(ui.form.nombre)}" style="${inputCss}margin-bottom:13px;" />
         ${esAdmin
           ? `<label style="${labelCss}">Usuario</label><input id="f_username" data-action="f_username" value="${esc(ui.form.username)}" autocomplete="off" style="${inputCss}margin-bottom:13px;" /><label style="${labelCss}">Contraseña</label><input id="f_password" data-action="f_password" type="password" value="${esc(ui.form.password)}" autocomplete="new-password" style="${inputCss}margin-bottom:20px;" />`
-          : `<label style="${labelCss}">Código de ingreso</label><input id="f_codigo" data-action="f_codigo" value="${esc(ui.form.codigo)}" autocomplete="off" style="${inputCss}margin-bottom:20px;" /><p style="font-size:12px;color:var(--soft);margin:-12px 2px 18px;">Comparte este código con el vendedor; con él entrará a la caja.</p>`}
+          : `<label style="${labelCss}">Código de ingreso</label><input id="f_codigo" data-action="f_codigo" value="${esc(ui.form.codigo)}" autocomplete="off" style="${inputCss}margin-bottom:13px;" /><p style="font-size:12px;color:var(--soft);margin:-6px 2px 13px;">Comparte este código con el vendedor; con él entrará a la caja.</p>
+             <label style="${labelCss}">Bingo asignado</label><select data-action="formBingo" style="${inputCss}margin-bottom:20px;appearance:none;-webkit-appearance:none;cursor:pointer;"><option value="">— Sin asignar —</option>${server.bingos.map((b) => `<option value="${b.id}" ${String(b.id) === String(ui.form.bingo) ? 'selected' : ''}>${esc(b.nombre)}${b.estado === 'cerrado' ? ' (cerrado)' : ''}</option>`).join('')}</select>`}
         <button data-action="crearUsuario" style="${primaryBtn}">Crear usuario</button>
+        <button data-action="closeModal" style="width:100%;margin-top:9px;padding:13px;border-radius:14px;border:none;background:transparent;color:var(--soft);font-weight:800;font-size:15px;cursor:pointer;">Cancelar</button>`, 'closeModal');
+    }
+    if (ui.modal === 'asignarBingo') {
+      html += sheet(`<div style="font-family:'Baloo 2',cursive;font-weight:800;font-size:20px;color:var(--ink);margin-bottom:16px;">Bingo de ${esc(ui.form.nombre)}</div>
+        <label style="${labelCss}">Bingo asignado</label>
+        <select data-action="formBingo" style="${inputCss}margin-bottom:20px;appearance:none;-webkit-appearance:none;cursor:pointer;"><option value="">— Sin asignar —</option>${server.bingos.map((b) => `<option value="${b.id}" ${String(b.id) === String(ui.form.bingo) ? 'selected' : ''}>${esc(b.nombre)}${b.estado === 'cerrado' ? ' (cerrado)' : ''}</option>`).join('')}</select>
+        <button data-action="guardarBingoVendedor" style="${primaryBtn}">Guardar</button>
         <button data-action="closeModal" style="width:100%;margin-top:9px;padding:13px;border-radius:14px;border:none;background:transparent;color:var(--soft);font-weight:800;font-size:15px;cursor:pointer;">Cancelar</button>`, 'closeModal');
     }
     return html;
@@ -521,20 +625,25 @@
       } else if (ui.error || !server.bingo) {
         content = `<div style="padding:40px 16px;text-align:center;color:var(--soft);font-weight:700;line-height:1.5;">${ui.error ? esc(ui.error) : 'No hay un bingo seleccionado.'}${isAdmin ? '<br><br>Crea uno en Administración.' : ''}</div>`;
       } else {
-        content = ui.tab === 'registrar' ? screenRegistrar() : ui.tab === 'tablero' ? screenTablero() : screenStats();
+        if (ui.tab === 'grupos' && !isAdmin) ui.tab = 'registrar';
+        content = ui.tab === 'registrar' ? screenRegistrar() : ui.tab === 'tablero' ? screenTablero() : ui.tab === 'grupos' ? screenGrupos() : screenStats();
       }
 
-      const bingoSel = server.bingos.length
-        ? `<select data-action="bingoSel" style="appearance:none;-webkit-appearance:none;background:rgba(255,255,255,0.18);border:1.5px solid rgba(255,255,255,0.3);color:#fff;font-weight:800;font-size:12px;padding:6px 10px;border-radius:99px;cursor:pointer;max-width:150px;">${server.bingos.map((b) => `<option style="color:#000;" value="${b.id}" ${b.id === server.bingoId ? 'selected' : ''}>${esc(b.nombre)}${b.estado === 'cerrado' ? ' (cerrado)' : ''}</option>`).join('')}</select>`
-        : '';
+      const pillCss = 'background:rgba(255,255,255,0.18);border:1.5px solid rgba(255,255,255,0.3);color:#fff;font-weight:800;font-size:12px;padding:6px 10px;border-radius:99px;max-width:150px;';
+      const bingoSel = isAdmin
+        ? (server.bingos.length
+          ? `<select id="bingoSelHdr" data-action="bingoSel" style="appearance:none;-webkit-appearance:none;cursor:pointer;${pillCss}">${server.bingos.map((b) => `<option style="color:#000;" value="${b.id}" ${b.id === server.bingoId ? 'selected' : ''}>${esc(b.nombre)}${b.estado === 'cerrado' ? ' (cerrado)' : ''}</option>`).join('')}</select>`
+          : '')
+        : `<span style="display:inline-block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;${pillCss}">${server.bingo ? esc(server.bingo.nombre) : 'Sin bingo asignado'}</span>`;
 
       const nav = showNav ? `<nav style="position:absolute;bottom:0;left:0;right:0;background:var(--surface);border-top:1.5px solid var(--line);display:flex;padding:8px 6px calc(8px + env(safe-area-inset-bottom));box-shadow:0 -4px 20px rgba(0,0,0,0.06);">
         <button data-action="tab" data-tab="registrar" style="${navBtn('registrar')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Registrar</button>
         <button data-action="tab" data-tab="tablero" style="${navBtn('tablero')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Tablero</button>
         <button data-action="tab" data-tab="stats" style="${navBtn('stats')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg>Estadísticas</button>
+        ${isAdmin ? `<button data-action="tab" data-tab="grupos" style="${navBtn('grupos')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41L11 3.83A2 2 0 0 0 9.59 3.24H4a1 1 0 0 0-1 1v5.59c0 .53.21 1.04.59 1.41l9.58 9.59a2 2 0 0 0 2.83 0l4.59-4.59a2 2 0 0 0 0-2.83z"/><circle cx="7.5" cy="7.5" r="1"/></svg>Grupos</button>` : ''}
       </nav>` : '';
 
-      inner = `<div style="width:100%;max-width:460px;min-height:100vh;background:var(--bg);display:flex;flex-direction:column;position:relative;box-shadow:0 0 60px rgba(0,0,0,0.22);overflow:hidden;">
+      inner = `<div style="width:100%;max-width:460px;height:100vh;height:100dvh;background:var(--bg);display:flex;flex-direction:column;position:relative;box-shadow:0 0 60px rgba(0,0,0,0.22);overflow:hidden;">
         <header style="background:linear-gradient(135deg,var(--headfrom),var(--headto));padding:16px 16px 14px;color:#fff;position:relative;overflow:hidden;flex:none;">
           <div style="position:absolute;top:-30px;right:-20px;width:120px;height:120px;border-radius:50%;background:rgba(255,255,255,0.10);"></div>
           <div style="display:flex;justify-content:space-between;align-items:flex-start;position:relative;gap:8px;">
@@ -564,10 +673,19 @@
   root.addEventListener('click', (e) => {
     const el = e.target.closest('[data-action]');
     if (!el) return;
+    if (el.tagName === 'SELECT') return; // los selects reaccionan a change, no a click
     const a = el.dataset.action;
     if (a === 'stop') return e.stopPropagation();
     if (a.startsWith('l_') || a.startsWith('f_')) return; // inputs
     if (actions[a]) { e.stopPropagation(); actions[a](el); }
+  });
+
+  // Selects: disparan su acción al cambiar de valor (nunca en click, que cerraría el dropdown).
+  root.addEventListener('change', (e) => {
+    const el = e.target.closest('select[data-action]');
+    if (!el) return;
+    const a = el.dataset.action;
+    if (actions[a]) actions[a](el);
   });
 
   // Inputs: guardar valor sin re-render (salvo filtro, que refresca la grilla).
@@ -577,6 +695,8 @@
     const a = el.dataset.action;
     switch (a) {
       case 'textInput': ui.textInput = el.value; break;
+      case 'gInput': ui.grupos.input = el.value; break;
+      case 'gNuevaZona': ui.grupos.nuevaZona = el.value; break;
       case 'blkDesde': ui.blkDesde = el.value.replace(/[^0-9]/g, ''); el.value = ui.blkDesde; break;
       case 'filtro': ui.filtro = el.value.replace(/[^0-9]/g, ''); el.value = ui.filtro; render(); break;
       case 'l_codigo': ui.login.codigo = el.value; break;
@@ -598,6 +718,8 @@
     if (e.key !== 'Enter') return;
     const el = e.target.closest('[data-action]');
     if (el && el.dataset.action === 'textInput') { e.preventDefault(); return actions.addLista(); }
+    if (el && el.dataset.action === 'gInput') { e.preventDefault(); return actions.asignarZona(); }
+    if (el && el.dataset.action === 'gNuevaZona') { e.preventDefault(); return actions.crearZona(); }
     const box = e.target.closest('[data-enter]');
     if (box && actions[box.dataset.enter]) { e.preventDefault(); actions[box.dataset.enter](); }
   });

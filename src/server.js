@@ -145,15 +145,18 @@ app.get(
   '/api/bingos',
   requireAuth,
   wrap(async (req, res) => {
-    const soloActivos = req.user.rol !== 'admin';
+    // El vendedor solo ve su bingo asignado (aunque esté cerrado, para mostrar el nombre).
+    const esVendedor = req.user.rol !== 'admin';
+    if (esVendedor && req.user.bingo_id == null) return res.json({ bingos: [] });
     const { rows } = await query(
       `SELECT b.id, b.nombre, b.fecha, b.precio, b.card_min, b.card_max, b.estado,
               COUNT(v.id) FILTER (WHERE v.status = 'activa') AS vendidos
          FROM bingos b
          LEFT JOIN ventas v ON v.bingo_id = b.id
-        ${soloActivos ? `WHERE b.estado = 'activo'` : ''}
+        ${esVendedor ? `WHERE b.id = $1` : ''}
         GROUP BY b.id
-        ORDER BY b.created_at DESC`
+        ORDER BY b.created_at DESC`,
+      esVendedor ? [req.user.bingo_id] : []
     );
     res.json({
       bingos: rows.map((b) => ({
@@ -235,6 +238,72 @@ app.post(
 );
 
 // ============================================================================
+//  GRUPOS / ZONAS (por bingo — solo admin)
+// ============================================================================
+app.post(
+  '/api/zonas',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const bingoId = Number(req.body?.bingo);
+    const nombre = String(req.body?.nombre || '').trim();
+    if (!Number.isInteger(bingoId)) return res.status(400).json({ error: 'Bingo inválido.' });
+    if (!nombre) return res.status(400).json({ error: 'La zona necesita un nombre.' });
+    const { rows: b } = await query('SELECT 1 FROM bingos WHERE id = $1', [bingoId]);
+    if (!b.length) return res.status(404).json({ error: 'Bingo no encontrado.' });
+    try {
+      const { rows } = await query(
+        `INSERT INTO bingo_zonas (bingo_id, nombre) VALUES ($1, $2) RETURNING id`,
+        [bingoId, nombre]
+      );
+      res.status(201).json({ id: Number(rows[0].id) });
+    } catch (e) {
+      if (e.code === '23505') return res.status(409).json({ error: 'Esa zona ya existe en este bingo.' });
+      throw e;
+    }
+  })
+);
+
+// Asignar (zona = id) o quitar (zona = null) la zona de un conjunto de cartones.
+app.post(
+  '/api/zonas/asignar',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const bingoId = Number(req.body?.bingo);
+    if (!Number.isInteger(bingoId)) return res.status(400).json({ error: 'Bingo inválido.' });
+    const { rows: bRows } = await query('SELECT * FROM bingos WHERE id = $1', [bingoId]);
+    const bingo = bRows[0];
+    if (!bingo) return res.status(404).json({ error: 'Bingo no encontrado.' });
+
+    const cards = Array.isArray(req.body?.cards) ? req.body.cards : [];
+    const nums = [...new Set(cards.map(Number))].filter(
+      (n) => Number.isInteger(n) && n >= bingo.card_min && n <= bingo.card_max
+    );
+    if (!nums.length) return res.status(400).json({ error: 'Ningún cartón es válido para este bingo.' });
+
+    if (req.body?.zona == null) {
+      const { rowCount } = await query(
+        `DELETE FROM tarjeta_zonas WHERE bingo_id = $1 AND card_number = ANY($2::int[])`,
+        [bingoId, nums]
+      );
+      return res.json({ quitados: rowCount, asignados: 0 });
+    }
+
+    const zonaId = Number(req.body.zona);
+    if (!Number.isInteger(zonaId)) return res.status(400).json({ error: 'Zona inválida.' });
+    const { rows: z } = await query('SELECT 1 FROM bingo_zonas WHERE id = $1 AND bingo_id = $2', [zonaId, bingoId]);
+    if (!z.length) return res.status(404).json({ error: 'Esa zona no pertenece a este bingo.' });
+
+    const { rowCount } = await query(
+      `INSERT INTO tarjeta_zonas (bingo_id, card_number, zona_id)
+         SELECT $1, unnest($2::int[]), $3
+         ON CONFLICT (bingo_id, card_number) DO UPDATE SET zona_id = EXCLUDED.zona_id`,
+      [bingoId, nums, zonaId]
+    );
+    res.json({ asignados: rowCount, quitados: 0 });
+  })
+);
+
+// ============================================================================
 //  USUARIOS (gestión — solo admin)
 // ============================================================================
 app.get(
@@ -242,17 +311,21 @@ app.get(
   requireAdmin,
   wrap(async (_req, res) => {
     const { rows } = await query(
-      `SELECT u.id, u.nombre, u.rol, u.username, u.activo, u.created_at,
+      `SELECT u.id, u.nombre, u.rol, u.username, u.activo, u.created_at, u.bingo_id,
+              b.nombre AS bingo_nombre,
               COUNT(v.id) FILTER (WHERE v.status = 'activa') AS ventas
          FROM usuarios u
+         LEFT JOIN bingos b ON b.id = u.bingo_id
          LEFT JOIN ventas v ON v.vendedor_id = u.id
-        GROUP BY u.id
+        GROUP BY u.id, b.nombre
         ORDER BY u.rol, u.nombre`
     );
     res.json({
       usuarios: rows.map((u) => ({
         id: Number(u.id), nombre: u.nombre, rol: u.rol, username: u.username,
         activo: u.activo, ventas: Number(u.ventas),
+        bingoId: u.bingo_id == null ? null : Number(u.bingo_id),
+        bingoNombre: u.bingo_nombre || null,
       })),
     });
   })
@@ -269,10 +342,17 @@ app.post(
     if (rol === 'vendedor') {
       const codigo = String(req.body?.codigo || '').trim();
       if (codigo.length < 4) return res.status(400).json({ error: 'El código debe tener al menos 4 caracteres.' });
+      let bingoId = null;
+      if (req.body?.bingo != null && req.body.bingo !== '') {
+        bingoId = Number(req.body.bingo);
+        if (!Number.isInteger(bingoId)) return res.status(400).json({ error: 'Bingo inválido.' });
+        const { rows: b } = await query('SELECT 1 FROM bingos WHERE id = $1', [bingoId]);
+        if (!b.length) return res.status(400).json({ error: 'Ese bingo no existe.' });
+      }
       try {
         const { rows } = await query(
-          `INSERT INTO usuarios (nombre, rol, codigo_hash) VALUES ($1, 'vendedor', $2) RETURNING id`,
-          [nombre, hmacCodigo(codigo)]
+          `INSERT INTO usuarios (nombre, rol, codigo_hash, bingo_id) VALUES ($1, 'vendedor', $2, $3) RETURNING id`,
+          [nombre, hmacCodigo(codigo), bingoId]
         );
         return res.status(201).json({ id: Number(rows[0].id) });
       } catch (e) {
@@ -328,6 +408,18 @@ app.patch(
       if (String(req.body.password).length < 6) return res.status(400).json({ error: 'Contraseña muy corta.' });
       set('password_hash', hashPassword(String(req.body.password)));
     }
+    if (req.body?.bingo !== undefined) {
+      if (target.rol !== 'vendedor') return res.status(400).json({ error: 'Solo los vendedores se asocian a un bingo.' });
+      if (req.body.bingo === null || req.body.bingo === '') {
+        set('bingo_id', null);
+      } else {
+        const bingoId = Number(req.body.bingo);
+        if (!Number.isInteger(bingoId)) return res.status(400).json({ error: 'Bingo inválido.' });
+        const { rows: b } = await query('SELECT 1 FROM bingos WHERE id = $1', [bingoId]);
+        if (!b.length) return res.status(400).json({ error: 'Ese bingo no existe.' });
+        set('bingo_id', bingoId);
+      }
+    }
     if (!campos.length) return res.status(400).json({ error: 'Nada que actualizar.' });
 
     valores.push(id);
@@ -347,7 +439,15 @@ app.patch(
 // ============================================================================
 //  OPERACIÓN (caja) — vendedor y admin
 // ============================================================================
+const SIN_BINGO = 'Aún no tienes un bingo asignado. Pide al administrador que te asigne uno.';
+
 async function getBingo(req) {
+  // El vendedor opera únicamente sobre su bingo asignado; se ignora ?bingo / body.bingo.
+  if (req.user.rol === 'vendedor') {
+    if (req.user.bingo_id == null) return null;
+    const { rows } = await query('SELECT * FROM bingos WHERE id = $1', [req.user.bingo_id]);
+    return rows[0] || null;
+  }
   const id = Number(req.query.bingo || req.body?.bingo);
   if (Number.isInteger(id)) {
     const { rows } = await query('SELECT * FROM bingos WHERE id = $1', [id]);
@@ -362,12 +462,16 @@ app.get(
   requireAuth,
   wrap(async (req, res) => {
     const bingo = await getBingo(req);
-    if (!bingo) return res.status(404).json({ error: 'No hay ningún bingo disponible.' });
+    if (!bingo) {
+      const msg = req.user.rol === 'vendedor' && req.user.bingo_id == null ? SIN_BINGO : 'No hay ningún bingo disponible.';
+      return res.status(404).json({ error: msg });
+    }
 
-    const [{ rows: zonaRows }, { rows: ventaRows }] = await Promise.all([
-      query('SELECT nombre FROM zonas ORDER BY orden, nombre'),
+    const [{ rows: zonaRows }, { rows: asigRows }, { rows: ventaRows }] = await Promise.all([
+      query('SELECT id, nombre FROM bingo_zonas WHERE bingo_id = $1 ORDER BY orden, nombre', [bingo.id]),
+      query('SELECT card_number, zona_id FROM tarjeta_zonas WHERE bingo_id = $1', [bingo.id]),
       query(
-        `SELECT v.card_number, v.metodo, v.zona, v.precio, v.created_at, u.nombre AS vendedor
+        `SELECT v.card_number, v.metodo, v.precio, v.created_at, u.nombre AS vendedor
            FROM ventas v LEFT JOIN usuarios u ON u.id = v.vendedor_id
           WHERE v.bingo_id = $1 AND v.status = 'activa'`,
         [bingo.id]
@@ -377,17 +481,20 @@ app.get(
     const ventas = {};
     for (const v of ventaRows) {
       ventas[v.card_number] = {
-        metodo: v.metodo, zona: v.zona, precio: Number(v.precio),
+        metodo: v.metodo, precio: Number(v.precio),
         fecha: new Date(v.created_at).getTime(), vendedor: v.vendedor || '—',
       };
     }
+    const asignaciones = {};
+    for (const a of asigRows) asignaciones[a.card_number] = Number(a.zona_id);
 
     res.json({
       bingo: {
         id: Number(bingo.id), nombre: bingo.nombre, precio: Number(bingo.precio),
         min: Number(bingo.card_min), max: Number(bingo.card_max), estado: bingo.estado,
       },
-      zonas: zonaRows.map((z) => z.nombre),
+      zonas: zonaRows.map((z) => ({ id: Number(z.id), nombre: z.nombre })),
+      asignaciones,
       metodos: METODOS,
       ventas,
     });
@@ -399,14 +506,16 @@ app.post(
   requireAuth,
   wrap(async (req, res) => {
     const bingo = await getBingo(req);
-    if (!bingo) return res.status(404).json({ error: 'Bingo no encontrado.' });
+    if (!bingo) {
+      const msg = req.user.rol === 'vendedor' && req.user.bingo_id == null ? SIN_BINGO : 'Bingo no encontrado.';
+      return res.status(404).json({ error: msg });
+    }
     if (bingo.estado !== 'activo') return res.status(400).json({ error: 'El bingo está cerrado.' });
 
-    const { cards, metodo, zona } = req.body || {};
+    const { cards, metodo } = req.body || {};
     if (!Array.isArray(cards) || cards.length === 0) return res.status(400).json({ error: 'Envía al menos un cartón.' });
     if (!METODOS_VALIDOS.has(metodo)) return res.status(400).json({ error: 'Método de pago inválido.' });
 
-    const grupo = typeof zona === 'string' && zona.trim() ? zona.trim() : 'Sin asignar';
     const nums = [...new Set(cards.map(Number))].filter(
       (n) => Number.isInteger(n) && n >= bingo.card_min && n <= bingo.card_max
     );
@@ -416,11 +525,11 @@ app.post(
       const out = [];
       for (const n of nums) {
         const { rows } = await client.query(
-          `INSERT INTO ventas (bingo_id, card_number, metodo, zona, precio, vendedor_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
+          `INSERT INTO ventas (bingo_id, card_number, metodo, precio, vendedor_id)
+             VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (bingo_id, card_number) WHERE status = 'activa' DO NOTHING
              RETURNING card_number`,
-          [bingo.id, n, metodo, grupo, bingo.precio, req.user.id]
+          [bingo.id, n, metodo, bingo.precio, req.user.id]
         );
         if (rows.length) out.push(n);
       }
@@ -445,6 +554,8 @@ app.delete(
     const card = Number(req.params.card);
     if (!Number.isInteger(bingoId) || !Number.isInteger(card))
       return res.status(400).json({ error: 'Parámetros inválidos.' });
+    if (req.user.rol === 'vendedor' && Number(req.user.bingo_id) !== bingoId)
+      return res.status(403).json({ error: 'No puedes anular ventas de otro bingo.' });
     const { rowCount } = await query(
       `UPDATE ventas SET status = 'anulada', voided_at = now(), anulada_por = $1
          WHERE bingo_id = $2 AND card_number = $3 AND status = 'activa'`,
